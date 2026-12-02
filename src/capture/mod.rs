@@ -93,6 +93,33 @@ impl VideoCodec {
     }
 }
 
+/// Whether Windows lets us hide its yellow capture border. Always Unknown on
+/// macOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum BorderAccess {
+    Unknown,
+    Allowed,
+    /// Windows 10: the border can't be turned off.
+    Unsupported,
+    /// The user's privacy setting says no.
+    DeniedByUser,
+    /// A policy on this PC (often work/school IT) says no.
+    DeniedBySystem,
+}
+
+static BORDER_ACCESS: std::sync::Mutex<BorderAccess> = std::sync::Mutex::new(BorderAccess::Unknown);
+
+/// Windows' latest answer about hiding the capture border.
+pub fn border_access() -> BorderAccess {
+    *BORDER_ACCESS.lock().unwrap()
+}
+
+#[allow(dead_code)]
+pub(crate) fn set_border_access(access: BorderAccess) {
+    *BORDER_ACCESS.lock().unwrap() = access;
+}
+
 #[derive(Clone)]
 pub struct CaptureConfig {
     pub kind: SourceKind,

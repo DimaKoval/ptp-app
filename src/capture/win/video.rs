@@ -1,4 +1,5 @@
-//! Windows.Graphics.Capture → D3D11 video processor → H.264.
+//! Windows.Graphics.Capture (or DXGI Desktop Duplication for whole
+//! monitors on Windows 10) → D3D11 video processor → H.264 / AV1.
 
 use super::encoder::{Encoded, Encoder};
 use super::sources::{hwnd, monitors};
@@ -6,7 +7,7 @@ use super::{Config, Shared, fit_size, qpc_us};
 use crate::capture::SourceKind;
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use windows::Foundation::TypedEventHandler;
@@ -83,19 +84,49 @@ fn capture_item(cfg: &Config) -> Result<GraphicsCaptureItem> {
     }
 }
 
-fn run_inner(
-    cfg: &Config,
-    shared: &Arc<Shared>,
-    ready: &mut Option<mpsc::Sender<std::result::Result<(u32, u32), String>>>,
-) -> Result<()> {
-    let (device, context) = create_device()?;
+/// DXGI Desktop Duplication failed in this run of the app: use WGC from now on.
+static DXGI_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Whole monitors on Windows 10 use DXGI Desktop Duplication, because WGC's
+/// yellow border can't be turned off there. Everything else uses WGC.
+/// PTP_CAPTURE_API=dxgi|wgc forces one (monitors only), for testing.
+fn use_dxgi(cfg: &Config) -> bool {
+    use crate::capture::{BorderAccess, border_access};
+    if cfg.kind != SourceKind::Display {
+        return false;
+    }
+    match std::env::var("PTP_CAPTURE_API").as_deref() {
+        Ok("dxgi") => return true,
+        Ok("wgc") => return false,
+        _ => {}
+    }
+    if DXGI_FAILED.load(Ordering::SeqCst) {
+        return false;
+    }
+    let _ = borderless_allowed(); // learns whether the border can be hidden
+    border_access() == BorderAccess::Unsupported
+}
+
+enum Source {
+    Wgc {
+        _item: GraphicsCaptureItem,
+        pool: Direct3D11CaptureFramePool,
+        session: GraphicsCaptureSession,
+        frame_rx: mpsc::Receiver<()>,
+        pool_size: SizeInt32,
+        d3d: IDirect3DDevice,
+    },
+    Dxgi(super::dupl::Duplicator),
+}
+
+const WGC_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
+
+fn open_wgc(cfg: &Config, device: &ID3D11Device) -> Result<Source> {
     let dxgi: IDXGIDevice = device.cast()?;
     let d3d: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
-
     let item = capture_item(cfg)?;
-    let mut pool_size = item.Size()?;
-    let format = DirectXPixelFormat::B8G8R8A8UIntNormalized;
-    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d, format, 3, pool_size)?;
+    let pool_size = item.Size()?;
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d, WGC_FORMAT, 3, pool_size)?;
     let session: GraphicsCaptureSession = pool.CreateCaptureSession(&item)?;
     let _ = session.SetIsCursorCaptureEnabled(true);
     // Windows 11 24H2+ may otherwise throttle frame delivery (~60 fps);
@@ -109,12 +140,96 @@ fn run_inner(
         let _ = frame_tx.send(());
         Ok(())
     }))?;
+    session.StartCapture()?;
+    Ok(Source::Wgc { _item: item, pool, session, frame_rx, pool_size, d3d })
+}
 
-    let (mut enc_w, mut enc_h) = fit_size(pool_size.Width as u32, pool_size.Height as u32, cfg.max_width, cfg.max_height);
+/// Copies `w`×`h` of `tex` into our own texture, (re)creating it on a size
+/// change.
+#[allow(clippy::too_many_arguments)]
+fn copy_into_held(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    held: &mut Option<(ID3D11Texture2D, u32, u32)>,
+    vp: &mut Converter,
+    tex: &ID3D11Texture2D,
+    w: u32,
+    h: u32,
+) -> Result<()> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { tex.GetDesc(&mut desc) };
+    let (w, h) = (w.min(desc.Width), h.min(desc.Height));
+    if held.as_ref().map(|x| (x.1, x.2)) != Some((w, h)) {
+        let copy_desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: desc.Format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            // Same binding as the captured frames, which the video
+            // processor accepts as input; render target + shader resource
+            // if the source texture has none.
+            BindFlags: if desc.BindFlags != 0 {
+                desc.BindFlags
+            } else {
+                (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32
+            },
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut t = None;
+        unsafe { device.CreateTexture2D(&copy_desc, None, Some(&mut t))? };
+        *held = Some((t.unwrap(), w, h));
+        vp.forget_inputs();
+    }
+    let dst = &held.as_ref().unwrap().0;
+    let b = D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
+    unsafe { context.CopySubresourceRegion(dst, 0, 0, 0, 0, tex, 0, Some(&b)) };
+    Ok(())
+}
+
+fn run_inner(
+    cfg: &Config,
+    shared: &Arc<Shared>,
+    ready: &mut Option<mpsc::Sender<std::result::Result<(u32, u32), String>>>,
+) -> Result<()> {
+    // DXGI needs a device on the GPU that drives the monitor; WGC is happy
+    // with the default one.
+    let mut opened = None;
+    if use_dxgi(cfg) {
+        let monitor = monitors().into_iter().nth(cfg.id.saturating_sub(1) as usize).map(|m| m.handle);
+        match monitor.ok_or_else(|| windows::core::Error::new(windows::core::HRESULT(-1), "display is no longer available")).and_then(super::dupl::open) {
+            Ok((d, device, context)) => {
+                eprintln!("capture: DXGI desktop duplication");
+                opened = Some((Source::Dxgi(d), device, context));
+            }
+            Err(e) => {
+                eprintln!("capture: DXGI desktop duplication unavailable ({e}); using Windows.Graphics.Capture");
+                DXGI_FAILED.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+    let (mut source, device, context) = match opened {
+        Some(o) => o,
+        None => {
+            let (device, context) = create_device()?;
+            (open_wgc(cfg, &device)?, device, context)
+        }
+    };
+    let (start_w, start_h) = match &source {
+        Source::Wgc { pool_size, .. } => (pool_size.Width as u32, pool_size.Height as u32),
+        Source::Dxgi(_) => {
+            let m = monitors().into_iter().nth(cfg.id.saturating_sub(1) as usize);
+            m.map(|m| ((m.rect.right - m.rect.left) as u32, (m.rect.bottom - m.rect.top) as u32)).unwrap_or((1920, 1080))
+        }
+    };
+
+    let (mut enc_w, mut enc_h) = fit_size(start_w, start_h, cfg.max_width, cfg.max_height);
     let mut vp = Converter::new(&device, &context, cfg.fps)?;
     let mut encoder = Encoder::new(&device, &context, cfg.codec, enc_w, enc_h, cfg.fps, cfg.bitrate_kbps)?;
     let mut bitrate = cfg.bitrate_kbps;
-    session.StartCapture()?;
     if let Some(tx) = ready.take() {
         let _ = tx.send(Ok((enc_w, enc_h)));
     }
@@ -140,60 +255,55 @@ fn run_inner(
             Some(_) => next_due.saturating_duration_since(Instant::now()).min(Duration::from_millis(20)),
             None => Duration::from_millis(20),
         };
-        let _ = frame_rx.recv_timeout(wait);
         let kbps = shared.bitrate_kbps.load(Ordering::SeqCst);
         if kbps != bitrate {
             bitrate = kbps;
             encoder.set_bitrate(kbps);
         }
 
-        // Newest frame only; older ones are dropped.
-        let mut latest = None;
-        while let Ok(f) = pool.TryGetNextFrame() {
-            latest = Some(f);
-        }
-
-        if let Some(frame) = latest {
-            let content: SizeInt32 = frame.ContentSize()?;
-            if content.Width > 0 && content.Height > 0 && (content.Width != pool_size.Width || content.Height != pool_size.Height) {
-                // The window was resized: grow/shrink the frame pool now, the
-                // encoder once the new size has been stable for 300 ms.
-                pool_size = content;
-                pool.Recreate(&d3d, format, 3, pool_size)?;
-                vp.forget_inputs();
+        match &mut source {
+            Source::Wgc { pool, frame_rx, pool_size, d3d, .. } => {
+                let _ = frame_rx.recv_timeout(wait);
+                // Newest frame only; older ones are dropped.
+                let mut latest = None;
+                while let Ok(f) = pool.TryGetNextFrame() {
+                    latest = Some(f);
+                }
+                if let Some(frame) = latest {
+                    let content: SizeInt32 = frame.ContentSize()?;
+                    if content.Width > 0
+                        && content.Height > 0
+                        && (content.Width != pool_size.Width || content.Height != pool_size.Height)
+                    {
+                        // The window was resized: grow/shrink the frame pool
+                        // now, the encoder once the new size has been stable
+                        // for 300 ms.
+                        *pool_size = content;
+                        pool.Recreate(&*d3d, WGC_FORMAT, 3, *pool_size)?;
+                        vp.forget_inputs();
+                    }
+                    let surface = frame.Surface()?;
+                    let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+                    let tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
+                    let (w, h) = (content.Width.max(1) as u32, content.Height.max(1) as u32);
+                    copy_into_held(&device, &context, &mut held, &mut vp, &tex, w, h)?;
+                    pending_pts = Some(frame.SystemRelativeTime()?.Duration / 10);
+                    drop(frame); // back to the pool right away
+                }
             }
-            let surface = frame.Surface()?;
-            let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
-            let tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            unsafe { tex.GetDesc(&mut desc) };
-            let w = (content.Width.max(1) as u32).min(desc.Width);
-            let h = (content.Height.max(1) as u32).min(desc.Height);
-            if held.as_ref().map(|x| (x.1, x.2)) != Some((w, h)) {
-                let copy_desc = D3D11_TEXTURE2D_DESC {
-                    Width: w,
-                    Height: h,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: desc.Format,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Usage: D3D11_USAGE_DEFAULT,
-                    // Same binding as the capture frames, which the video
-                    // processor already accepts as input.
-                    BindFlags: desc.BindFlags,
-                    CPUAccessFlags: 0,
-                    MiscFlags: 0,
-                };
-                let mut t = None;
-                unsafe { device.CreateTexture2D(&copy_desc, None, Some(&mut t))? };
-                held = Some((t.unwrap(), w, h));
-                vp.forget_inputs();
+            Source::Dxgi(d) => {
+                let acquired = d.acquire(wait).inspect_err(|e| {
+                    eprintln!("capture: DXGI desktop duplication failed ({e}); switching to Windows.Graphics.Capture");
+                    DXGI_FAILED.store(true, Ordering::SeqCst);
+                })?;
+                if let Some(a) = acquired {
+                    copy_into_held(&device, &context, &mut held, &mut vp, &a.tex, a.width, a.height)?;
+                    let (dst, w, h) = held.clone().unwrap();
+                    d.draw_cursor(&dst, &a.tex, w, h)?;
+                    d.release();
+                    pending_pts = Some(a.pts_us);
+                }
             }
-            let dst = &held.as_ref().unwrap().0;
-            let b = D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
-            unsafe { context.CopySubresourceRegion(dst, 0, 0, 0, 0, &tex, 0, Some(&b)) };
-            pending_pts = Some(frame.SystemRelativeTime()?.Duration / 10);
-            drop(frame); // back to the pool right away
         }
         let Some((src_tex, cw, ch)) = held.clone() else {
             encoder.poll(&mut out)?;
@@ -250,8 +360,10 @@ fn run_inner(
             (shared.callbacks.video)(&e.data, e.pts_us, e.key);
         }
     }
-    let _ = session.Close();
-    let _ = pool.Close();
+    if let Source::Wgc { session, pool, .. } = &source {
+        let _ = session.Close();
+        let _ = pool.Close();
+    }
     Ok(())
 }
 
@@ -392,20 +504,32 @@ impl Converter {
 }
 
 /// The yellow capture border can only be turned off after asking Windows for
-/// borderless access (granted automatically to unpackaged desktop apps on
-/// Windows 11). Asked once per process; false on systems without the API.
+/// borderless access, which the user controls in Windows' privacy settings
+/// (Windows 11). The answer is published for the UI. A "no" is asked again
+/// on every capture start, so changing the setting works without restarting
+/// the app; "yes" and "not supported" (Windows 10) are final.
 fn borderless_allowed() -> bool {
+    use crate::capture::{BorderAccess, set_border_access};
     use std::sync::OnceLock;
     use windows::Graphics::Capture::{GraphicsCaptureAccess, GraphicsCaptureAccessKind};
     use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    *ALLOWED.get_or_init(|| {
-        let status = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
-            .and_then(|op| op.join());
-        let ok = matches!(status, Ok(AppCapabilityAccessStatus::Allowed));
-        if !ok {
-            eprintln!("borderless capture not available: {status:?}");
-        }
-        ok
-    })
+    static SETTLED: OnceLock<BorderAccess> = OnceLock::new();
+    if let Some(a) = SETTLED.get() {
+        return *a == BorderAccess::Allowed;
+    }
+    let status = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless).and_then(|op| op.join());
+    let access = match status {
+        Err(_) => BorderAccess::Unsupported,
+        Ok(AppCapabilityAccessStatus::Allowed) => BorderAccess::Allowed,
+        Ok(AppCapabilityAccessStatus::DeniedBySystem) => BorderAccess::DeniedBySystem,
+        Ok(_) => BorderAccess::DeniedByUser,
+    };
+    if access != BorderAccess::Allowed {
+        eprintln!("borderless capture not available: {status:?}");
+    }
+    if matches!(access, BorderAccess::Allowed | BorderAccess::Unsupported) {
+        let _ = SETTLED.set(access);
+    }
+    set_border_access(access);
+    access == BorderAccess::Allowed
 }

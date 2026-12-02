@@ -232,6 +232,8 @@ struct App {
     show_network: bool,
     relays_text: String,
     window_filter: String,
+    /// The "Windows refused to hide the yellow border" snackbar was closed.
+    border_hint_dismissed: bool,
 }
 
 pub fn run(rt: tokio::runtime::Runtime) -> anyhow::Result<()> {
@@ -266,6 +268,7 @@ impl App {
             applied: None,
             applied_bitrate: settings.bitrate_mbps,
             reconfig_rx: None,
+            border_hint_dismissed: false,
             live_source: None,
             pending_source: None,
             picking_source: false,
@@ -493,6 +496,89 @@ impl App {
             let _ = tx.send(control.reconfigure(src, &settings).map_err(|e| e.to_string()));
             ctx.request_repaint();
         });
+    }
+
+    /// Windows 11 draws a yellow border around what's captured unless the
+    /// user allows apps to hide it. When Windows said no, a banner at the top
+    /// of the live screen explains where to change that.
+    fn border_banner(&mut self, ui: &mut egui::Ui) {
+        use crate::capture::{BorderAccess, border_access};
+        // Debug: PTP_UI_BORDER_DENIED=user|system shows it on any OS.
+        let access = match std::env::var("PTP_UI_BORDER_DENIED").as_deref() {
+            Ok("system") => BorderAccess::DeniedBySystem,
+            Ok(_) => BorderAccess::DeniedByUser,
+            Err(_) => border_access(),
+        };
+        let by_policy = match access {
+            BorderAccess::DeniedByUser => false,
+            BorderAccess::DeniedBySystem => true,
+            _ => return,
+        };
+        if self.border_hint_dismissed {
+            return;
+        }
+        let mut open_settings = false;
+        let mut retry = false;
+        let mut dismiss = false;
+        let text = if by_policy {
+            "Your viewers don't see the border, only you do. Hiding it is blocked by a policy on this PC \
+             (often set by work or school IT), so it may not be changeable here. If you manage this PC, check \
+             Settings › Privacy & security › Screenshot borders."
+        } else {
+            "Your viewers don't see the border, only you do. To hide it, open Settings › Privacy & security › \
+             Screenshot borders, turn it on and allow desktop apps, then press Try again."
+        };
+        egui::Frame::new()
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, AMBER.gamma_multiply(0.6)))
+            .corner_radius(12)
+            .inner_margin(Margin::symmetric(16, 14))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(icon::WARNING).size(20.0).color(AMBER));
+                        ui.label(RichText::new("Windows refused to hide the yellow capture border").strong().size(14.0));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let x = egui::Button::new(RichText::new(icon::X).color(MUTED)).frame(false);
+                            if ui.add(x).on_hover_text("Dismiss").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(text).size(13.0).color(TEXT));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let open = egui::Button::new(
+                            RichText::new(format!("{}  Open Settings", icon::GEAR)).color(Color32::WHITE).strong(),
+                        )
+                        .fill(ACCENT)
+                        .corner_radius(8);
+                        if ui.add(open).clicked() {
+                            open_settings = true;
+                        }
+                        let again =
+                            egui::Button::new(RichText::new(format!("{}  Try again", icon::ARROW_CLOCKWISE)).strong()).corner_radius(8);
+                        let again = ui.add_enabled(self.reconfig_rx.is_none(), again);
+                        if again.on_hover_text("Restarts the capture (viewers stay connected)").clicked() {
+                            retry = true;
+                        }
+                    });
+                });
+            });
+        ui.add_space(12.0);
+        if open_settings {
+            open_border_settings();
+        }
+        if retry {
+            // Re-applying the same settings restarts capture, which asks
+            // Windows again.
+            self.applied = None;
+        }
+        if dismiss {
+            self.border_hint_dismissed = true;
+        }
     }
 
     fn stop(&mut self) {
@@ -1038,6 +1124,18 @@ impl App {
     }
 
     fn live_view(&mut self, ui: &mut egui::Ui) {
+        // Scrolls, so Stop sharing stays reachable when the banner below
+        // makes the column taller than a small window.
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(760.0);
+                self.border_banner(ui);
+            });
+            self.live_view_body(ui);
+        });
+    }
+
+    fn live_view_body(&mut self, ui: &mut egui::Ui) {
         let Some(session) = &self.session else { return };
         let elapsed = session.started.elapsed().as_secs();
         let link = session.link.clone();
@@ -1300,4 +1398,13 @@ fn pretty_bundle(bid: &str) -> String {
         return c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
     }
     bid.rsplit('.').next().unwrap_or(bid).to_string()
+}
+
+/// Opens Windows' "Screenshot borders" privacy page (or Settings itself if
+/// this Windows doesn't have that page).
+fn open_border_settings() {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer.exe").arg("ms-settings:privacy-graphicscapturewithoutborder").spawn();
+    }
 }

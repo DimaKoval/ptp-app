@@ -8,6 +8,7 @@
 //!   tree, or a single app), plus the default microphone if asked.
 
 mod audio;
+mod dupl;
 mod encoder;
 mod letterbox;
 mod sources;

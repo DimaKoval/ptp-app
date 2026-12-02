@@ -73,10 +73,19 @@ Download `ptp-share.exe` from the latest
 (or a [release](https://github.com/DimaKoval/ptp-app/releases)) and run it.
 It's a single self-contained file: no installer, no runtime to install.
 
-- Video: Windows.Graphics.Capture → GPU colour conversion → Media
+- Video: Windows.Graphics.Capture (on Windows 10, whole monitors use DXGI
+  Desktop Duplication instead, with Windows.Graphics.Capture as the
+  fallback) → GPU colour conversion → Media
   Foundation AV1 or H.264 (hardware encoder when available; H.264 falls
   back to software). See **Video codec** below.
 - Audio: WASAPI process loopback: system audio minus Discord, or one app.
+- Windows 11 draws a yellow border around what's being shared (only you see
+  it) unless you allow apps to hide it: Settings › Privacy & security ›
+  Screenshot borders. If Windows refuses, the app says so on the live screen,
+  with a button that opens that page and a Try again button. On Windows 10
+  the border can't be turned off, so whole monitors are captured with DXGI
+  Desktop Duplication (no border); a single shared window still shows it.
+  `PTP_CAPTURE_API=dxgi` or `=wgc` forces either for monitors (testing).
 - Windows SmartScreen may warn the first time, because the exe isn't
   code-signed: click "More info" → "Run anyway".
 
