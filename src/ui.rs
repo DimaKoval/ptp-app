@@ -1249,7 +1249,9 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(format!("Signaling relays {relays_up}/{}", relays.len())).size(12.0).color(MUTED));
                     for r in &relays {
+                        // Host name only: room relays end in /r/{room}.
                         let name = r.url.trim_start_matches("wss://").trim_start_matches("ws://");
+                        let name = name.split('/').next().unwrap_or(name);
                         badge(ui, name, if r.connected { GREEN } else { MUTED });
                     }
                 });

@@ -1,4 +1,4 @@
-//! Serverless signaling over public Nostr relays.
+//! Serverless signaling over Nostr relays (our own plus public ones).
 //!
 //! The room link carries a random 32-byte secret in its URL fragment (never sent
 //! to any server). From it both sides derive:
@@ -26,12 +26,31 @@ use tokio_tungstenite::tungstenite::Message;
 
 pub const EVENT_KIND: u32 = 25050;
 
+/// Our own relay (github.com/DimaKoval/ptp-nostr-relay) plus public ones.
+/// Every message goes to all of them, so any one being down doesn't matter.
+/// Our relay runs one server per room: `{room}` is replaced with the room
+/// topic when connecting (see [`relay_url`]).
 pub const DEFAULT_RELAYS: &[&str] = &[
+    "wss://ptp-nostr-relay.unig-dk.workers.dev/r/{room}",
     "wss://relay.damus.io",
     "wss://nos.lol",
     "wss://relay.primal.net",
     "wss://nostr.mom",
 ];
+
+/// Placeholder in a relay URL that is replaced with the room topic.
+pub const ROOM_PLACEHOLDER: &str = "{room}";
+
+/// The URL to connect to for `room`: relay URLs may contain `{room}`, e.g.
+/// `wss://relay.example/r/{room}`, so that every room gets its own server
+/// process near the host. Other URLs are used as is.
+pub fn relay_url(template: &str, topic: &str) -> String {
+    template.replace(ROOM_PLACEHOLDER, topic)
+}
+
+/// Defaults before our own relay was added (up to 0.3.2). Saved settings that
+/// still hold exactly this list are moved to the current defaults on load.
+pub const OLD_DEFAULT_RELAYS: &[&str] = &["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net", "wss://nostr.mom"];
 
 // ───────────────────────────── room ─────────────────────────────
 
@@ -341,7 +360,8 @@ async fn relay_session(
     in_tx: &mpsc::UnboundedSender<Incoming>,
     seen: &Arc<Mutex<SeenSet>>,
 ) -> Result<()> {
-    let (ws, _) = tokio::time::timeout(Duration::from_secs(8), tokio_tungstenite::connect_async(url))
+    let target = relay_url(url, &sig.room.topic);
+    let (ws, _) = tokio::time::timeout(Duration::from_secs(8), tokio_tungstenite::connect_async(target))
         .await
         .map_err(|_| anyhow!("connect timeout"))??;
     let (mut write, mut read) = ws.split();
@@ -451,5 +471,12 @@ mod tests {
         let sig = secp256k1::schnorr::Signature::from_byte_array(sigb);
         let pk = id.keypair.x_only_public_key().0;
         assert!(secp256k1::schnorr::verify(&sig, &idb, &pk).is_ok());
+    }
+
+    #[test]
+    fn relay_url_fills_in_the_room() {
+        let topic = "ab".repeat(32);
+        assert_eq!(relay_url("wss://r.example/r/{room}", &topic), format!("wss://r.example/r/{topic}"));
+        assert_eq!(relay_url("wss://relay.damus.io", &topic), "wss://relay.damus.io");
     }
 }

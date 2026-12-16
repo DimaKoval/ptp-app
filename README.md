@@ -9,12 +9,15 @@ https://dimakoval.github.io/ptp-web/.
   encodes H.264 on the GPU. Audio is encoded as Opus.
 - **Streaming:** each viewer gets a direct WebRTC connection (`webrtc-rs`).
   The video is encoded once and sent to everyone.
-- **Signaling:** the offer and answer travel over public Nostr relays as
-  encrypted, ephemeral messages. The room secret lives only in the link's
-  `#fragment`.
+- **Signaling:** the offer and answer travel over Nostr relays as encrypted,
+  ephemeral messages: our own relay
+  ([ptp-nostr-relay](https://github.com/DimaKoval/ptp-nostr-relay), on
+  Cloudflare Workers) plus four public ones. Every message goes to all of
+  them, so one being down doesn't matter. The room secret lives only in the
+  link's `#fragment`.
 
 ```
-host app ──(encrypted offer/answer via public Nostr relays)── browser
+host app ──(encrypted offer/answer via Nostr relays)── browser
     └──────────── direct WebRTC (DTLS-SRTP): video + audio ──────────┘
 ```
 
@@ -110,7 +113,9 @@ cargo build --release --target x86_64-pc-windows-gnu
   "Include my microphone" (macOS 15+).
 - **Network:** viewer page URL (default:
   `https://dimakoval.github.io/ptp-web/`), an optional TURN server, and the
-  signaling relays.
+  signaling relays. Saved relay lists that were never edited move to the new
+  defaults automatically. `{room}` in a relay URL is replaced with the room
+  topic, so our relay runs a separate server for each room, near the host.
 
 **Video codec:** the stream starts as H.264, which every browser plays. On a
 Windows PC with a hardware AV1 encoder (NVIDIA RTX 40+, AMD RX 7000+, Intel

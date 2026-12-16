@@ -25,7 +25,7 @@ impl Resolution {
             Resolution::P720 => "720p",
             Resolution::P1080 => "1080p",
             Resolution::P1440 => "1440p",
-            Resolution::P2160 => "4K",
+            Resolution::P2160 => "2160p",
         }
     }
 
@@ -136,6 +136,10 @@ impl Settings {
             .unwrap_or_default();
         if s.viewer_url.trim().is_empty() || s.viewer_url.trim() == OLD_DEFAULT_VIEWER_URL {
             s.viewer_url = DEFAULT_VIEWER_URL.into();
+        }
+        // Users who never edited the relay list get new default relays too.
+        if s.relays.iter().map(|r| r.trim()).eq(crate::signaling::OLD_DEFAULT_RELAYS.iter().copied()) {
+            s.relays = crate::signaling::DEFAULT_RELAYS.iter().map(|r| r.to_string()).collect();
         }
         s
     }
